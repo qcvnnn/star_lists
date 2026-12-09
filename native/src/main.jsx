@@ -133,7 +133,7 @@ function App() {
     setError('')
   }
 
-  const card = cards.find(item => item.id === selected)
+  const card = results?.find(item => item.id === selected) ?? cards.find(item => item.id === selected)
   const feedIndex = Math.max(0, cards.findIndex(item => item.id === feedId))
   const feedCard = cards[feedIndex]
   const filtered = (results ?? cards).filter(matchesFilters)
@@ -155,6 +155,7 @@ function App() {
       <button onClick={() => setSelected(null)}>← К каталогу</button>
       {image(card)}
       <h2>{card.title}</h2>
+      {card.score !== undefined && <p>Сходство: {card.score.toFixed(3)}</p>}
       <p>{card.description || 'Описание пока не добавлено.'}</p>
       <p>Дата получения: {card.received_date || '—'}</p>
       <p>Планет в зоне обитаемости: {card.habitable_planets ?? '—'}</p>
