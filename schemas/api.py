@@ -33,9 +33,6 @@ class CatalogRead(BaseModel):
     page: int
     limit: int
 
-class NativeStarRead(StarDetailRead):
-    clip_description: str
-
 class PublishRequest(BaseModel):
     description: str = Field(description="Описание звёздной системы")
     received_date: date = Field(description="Дата получения", examples=["2026-10-13"])

@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 from uuid import uuid4
 from minio import Minio
-from schemas.api import CatalogRead, FeedRead, NativeStarRead, RegisterRequest, UserRead, StarDetailRead, PublishRequest, LikeRequest, LoginRequest
+from schemas.api import CatalogRead, FeedRead, RegisterRequest, UserRead, StarDetailRead, PublishRequest, LikeRequest, LoginRequest
 from core.current_user import (
     get_current_user,
     get_optional_user,
@@ -304,28 +304,6 @@ async def get_star_detail(
         ),
         "description": star.description,
     }
-
-
-@router.get("/native/catalog", response_model=list[NativeStarRead], tags=["Звёзды"])
-async def native_catalog(db: AsyncSession = Depends(get_db)):
-    likes_count = (
-        select(func.count(Like.id)).where(Like.star_id == Star.id)
-        .correlate(Star).scalar_subquery()
-    )
-    query = select(Star, likes_count).where(
-        Star.status == "Опубликован", Star.clip_description.is_not(None)
-    ).order_by(Star.id)
-    return [
-        {
-            "id": star.id, "title": star.title, "description": star.description,
-            "creator_id": star.creator_id, "is_owner": 0, "likes_count": likes,
-            "image_url": media_url(star.image_url, "image"),
-            "video_url": media_url(star.video_url, "video"),
-            "received_date": star.received_date, "habitable_planets": star.habitable_planets,
-            "clip_description": star.clip_description,
-        }
-        for star, likes in await db.execute(query)
-    ]
 
 
 @router.get("/catalog", response_model=CatalogRead,

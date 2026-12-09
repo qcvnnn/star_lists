@@ -37,7 +37,6 @@ class Star(Base):
     description: Mapped[str | None] = mapped_column(
         Text, nullable=True
     )
-    clip_description: Mapped[str | None] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
