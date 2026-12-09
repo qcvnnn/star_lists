@@ -4,22 +4,77 @@ import { invoke } from '@tauri-apps/api/core'
 import './styles.css'
 
 const fallback = new URL('./default-star.jpg', window.location.href).href
-function imageUrl(value, host) {
-  if (!value) return fallback
+const icons = './icons/'
+function mediaUrl(value, host, defaultUrl = fallback) {
+  if (!value) return defaultUrl
   try {
     const url = new URL(value, 'http://' + host + ':8000')
     if (['localhost', '127.0.0.1', '0.0.0.0'].includes(url.hostname)) url.hostname = host
-    return ['http:', 'https:'].includes(url.protocol) ? url.href : fallback
-  } catch { return fallback }
+    return ['http:', 'https:'].includes(url.protocol) ? url.href : defaultUrl
+  } catch { return defaultUrl }
 }
 
+function FeedPage({ card, host, onNext }) {
+  const [expanded, setExpanded] = useState(false)
+  const [videoFailed, setVideoFailed] = useState(false)
+  const poster = mediaUrl(card.image_url, host)
+  const video = card.video_url === '/static/media/default-star.mp4'
+    ? ''
+    : mediaUrl(card.video_url, host, '')
+  const description = card.description || 'Описание пока не добавлено.'
+  const date = card.received_date?.split('-').reverse().join('.') || '—'
+  return <article className="feed-page">
+    {video && !videoFailed
+      ? <video className="star-video" src={video} poster={poster} autoPlay muted loop playsInline onError={() => setVideoFailed(true)} />
+      : <img className="star-video" src={poster} alt={card.title} onError={event => {
+        if (event.currentTarget.src !== fallback) event.currentTarget.src = fallback
+      }} />}
+    <div className="feed-shade" />
+    <div className="feed-overlay">
+      <div className="feed-description">
+        <div className="feed-heading">
+          <img className="avatar" src={poster} alt="" onError={event => {
+            if (event.currentTarget.src !== fallback) event.currentTarget.src = fallback
+          }} />
+          <h1>{card.title}</h1>
+        </div>
+        <p>{!expanded && description.length > 120 ? description.slice(0, 120) + '…' : description}</p>
+        {description.length > 120 && <button className="more-button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? 'Меньше' : 'Больше'}
+        </button>}
+      </div>
+      <div className="feed-facts">
+        <span title="Дата получения"><img src={icons + 'calendar.svg'} alt="Дата получения" />{date}</span>
+        <span title="Планеты в зоне обитаемости"><img src={icons + 'planet.svg'} alt="Планеты в зоне обитаемости" />{card.habitable_planets ?? '—'}</span>
+        {card.likes_count != null && <span title="Количество лайков">♡ {card.likes_count}</span>}
+        <button className="next-button" aria-label="Следующая звезда" disabled={!onNext} onClick={onNext}>→</button>
+      </div>
+    </div>
+  </article>
+}
+
+function BottomNav({ page, onFeed, onCatalog }) {
+  return <nav className="bottom-nav" aria-label="Основная навигация">
+    <button className="nav-link" aria-current={page === 'feed' ? 'page' : undefined} onClick={onFeed}>
+      <img src={icons + 'feed.svg'} alt="" />Лента
+    </button>
+    <button className="nav-link" disabled><img src={icons + 'add.svg'} alt="" />Добавление</button>
+    <button className="nav-link" aria-current={page === 'catalog' ? 'page' : undefined} onClick={onCatalog}>
+      <img src={icons + 'grid.svg'} alt="" />Плитка
+    </button>
+    <button className="nav-link" disabled><span aria-hidden="true" className="login-icon">♙</span>Вход</button>
+  </nav>
+}
+
+const host = import.meta.env.VITE_SERVER_IP || '172.16.242.254'
+
 function App() {
-  const [host, setHost] = useState(localStorage.getItem('server-ip') || import.meta.env.VITE_SERVER_IP || '172.16.242.254')
-  const [activeHost, setActiveHost] = useState(host)
   const [cards, setCards] = useState([])
   const [name, setName] = useState('')
   const [date, setDate] = useState('')
   const [selected, setSelected] = useState(null)
+  const [page, setPage] = useState('catalog')
+  const [feedId, setFeedId] = useState(null)
   const [results, setResults] = useState(null)
   const [network, setNetwork] = useState('')
   const [searching, setSearching] = useState(false)
@@ -27,25 +82,26 @@ function App() {
   const loadVersion = useRef(0)
   const lookupVersion = useRef(0)
 
-  async function refresh(server) {
+  async function refresh() {
     const version = ++loadVersion.current
     lookupVersion.current++
     setSearching(false)
     setResults(null)
     setNetwork('Загружаем каталог…')
     try {
-      const data = await invoke('load_catalog', { host: server })
+      const data = await invoke('load_catalog', { host })
       if (version !== loadVersion.current) return
       setCards(data)
-      setActiveHost(server)
-      localStorage.setItem('server-ip', server)
       setNetwork('')
     } catch (err) {
-      if (version === loadVersion.current) setNetwork(String(err))
+      if (version === loadVersion.current) {
+        console.error('Не удалось загрузить каталог', err)
+        setNetwork('Не удалось подключиться к серверу. Попробуйте обновить каталог.')
+      }
     }
   }
 
-  useEffect(() => { void refresh(host) }, [])
+  useEffect(() => { void refresh() }, [])
 
   async function search(file) {
     if (!file) return
@@ -78,19 +134,24 @@ function App() {
   }
 
   const card = cards.find(item => item.id === selected)
+  const feedIndex = Math.max(0, cards.findIndex(item => item.id === feedId))
+  const feedCard = cards[feedIndex]
   const filtered = (results ?? cards).filter(matchesFilters)
-  const image = item => <img src={imageUrl(item.image_url, activeHost)} alt={item.title}
+  const image = item => <img src={mediaUrl(item.image_url, host)} alt={item.title}
     onError={event => { if (event.currentTarget.src !== fallback) event.currentTarget.src = fallback }} />
 
-  return <main>
-    <header><h1>Звёздные системы</h1>
-      <form onSubmit={event => { event.preventDefault(); void refresh(host.trim()) }}>
-        <label>IP сервера <input value={host} onChange={event => setHost(event.target.value)} required /></label>
-        <button>Обновить каталог</button>
-      </form>
+  return <main className="app-shell">
+    <div className="app-content">
+    {page === 'catalog' && !card && <header><h1>Звёздные системы</h1>
+      <button onClick={refresh}>Обновить каталог</button>
       {network && <p role="status">{network}</p>}
-    </header>
-    {card ? <section className="details">
+    </header>}
+    {page === 'feed' ? <section className="feed-view" aria-label="Лента">
+      {feedCard ? <FeedPage key={feedCard.id} card={feedCard} host={host}
+        onNext={cards.length > 1 ? () => setFeedId(cards[(feedIndex + 1) % cards.length].id) : undefined} />
+        : <div className="empty-feed"><h1>Лента</h1><p role="status">{network || 'Карточки не найдены'}</p>
+          <button onClick={() => setPage('catalog')}>Перейти в плитку</button></div>}
+    </section> : card ? <section className="details">
       <button onClick={() => setSelected(null)}>← К каталогу</button>
       {image(card)}
       <h2>{card.title}</h2>
@@ -114,6 +175,11 @@ function App() {
         <button onClick={() => setSelected(item.id)}>Подробнее</button>
       </article>)}</section>
     </>}
+    </div>
+    <BottomNav page={page} onFeed={() => setPage('feed')} onCatalog={() => {
+      setSelected(null)
+      setPage('catalog')
+    }} />
   </main>
 }
 
