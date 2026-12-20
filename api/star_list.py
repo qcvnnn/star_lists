@@ -1,5 +1,5 @@
 from datetime import date, datetime, timezone
-from fastapi import APIRouter, Query, HTTPException, Depends, Form, Response
+from fastapi import APIRouter, Query, HTTPException, Depends, Form, Response, Request
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from db.session import get_db
@@ -12,8 +12,15 @@ from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 from uuid import uuid4
 from minio import Minio
-from schemas.api import RegisterRequest, UserRead, StarRead, StarDetailRead, PublishRequest, LikeRequest
-from core.current_user import get_current_user
+from schemas.api import StarRead, RegisterRequest, UserRead, StarDetailRead, PublishRequest, LikeRequest, LoginRequest
+from core.current_user import (
+    get_current_user,
+    get_optional_user,
+    redis_client,
+)
+
+from secrets import token_urlsafe
+from core.config import ROOT_DIR
 
 
 router = APIRouter(prefix="/api/star_list")
@@ -23,6 +30,10 @@ minio_client = Minio(
     secret_key=settings.MINIO_SECRET_KEY,
     secure=False,
 )
+
+CREATE_SESSION_SCRIPT = (
+    ROOT_DIR / "scripts" / "create_session.lua"
+).read_text(encoding="utf-8")
 
 def upload_file(file) -> str:
     extension = Path(file.filename or "").suffix.lower()
@@ -41,7 +52,12 @@ def upload_file(file) -> str:
 
 
 
-@router.get("/draft", response_model=StarDetailRead)
+@router.get("/draft", response_model=StarDetailRead,
+    summary='Получить свой черновик',
+    description='Требуется вход. Единственный черновик текущего пользователя; ID не передаётся.',
+    tags=['Звёзды'],
+    responses={401: {'description': ''}, 404: {'description': ''}},
+)
 async def open_draft(db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user),):
     star = await db.scalar(
         select(Star).where(
@@ -70,11 +86,16 @@ async def open_draft(db: AsyncSession = Depends(get_db), current_user: dict = De
     }
 
 
-@router.post("/stars")
+@router.post("/stars", response_class=Response, status_code=202,
+    summary='Создать звезду',
+    description='Требуется вход. Название и два файла передаются как multipart/form-data. Файлы сохраняются в MinIO. Создатель определяется по сессии. Не более одного черновика.',
+    tags=['Звёзды'],
+    responses={401: {'description': ''}, 404: {'description': ''}},
+)
 async def create_star(
     title: str = Form(..., min_length=1, max_length=100),
-    image: UploadFile = File(...),
-    video: UploadFile = File(...),
+    image: UploadFile = File(..., description="Файл изображения"),
+    video: UploadFile = File(..., description="Файл видео"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
@@ -107,7 +128,12 @@ async def create_star(
     await db.commit()
     return Response(status_code=202)
 
-@router.put("/stars/{star_id}/publish")
+@router.put("/stars/{star_id}/publish", response_class=Response,
+    summary='Опубликовать звезду',
+    description='Требуется вход. Заполняет поля и публикует только собственный черновик. Дата формирования устанавливается сервером.',
+    tags=['Звёзды'],
+    responses={401: {'description': ''}, 404: {'description': ''}},
+)
 async def publish_star(
     star_id: int,
     payload: PublishRequest,
@@ -135,7 +161,12 @@ async def publish_star(
     return Response(status_code=200)
 
 
-@router.delete("/stars/{star_id}")
+@router.delete("/stars/{star_id}", response_class=Response,
+    summary='Удалить свою звезду',
+    description='Требуется вход. Логическое удаление собственной звезды; запись остаётся в БД.',
+    tags=['Звёзды'],
+    responses={401: {'description': ''}, 404: {'description': ''}},
+)
 async def delete_star(star_id: int,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),):
@@ -155,7 +186,12 @@ async def delete_star(star_id: int,
 
     return Response(status_code=200)
 
-@router.post("/stars/{star_id}/likes")
+@router.post("/stars/{star_id}/likes", response_class=Response,
+    summary='Поставить или снять лайк',
+    description='Требуется вход. value=1 ставит лайк, value=0 снимает. Только опубликованные звёзды. Повторный лайк не создаёт дубликат.',
+    tags=['Звёзды'],
+    responses={401: {'description': ''}, 404: {'description': ''}},
+)
 async def set_like(
     star_id: int,
     payload: LikeRequest,
@@ -203,12 +239,12 @@ async def set_like(
     return Response(status_code=200)
 
 
-@router.get("/feed", response_model=StarDetailRead)
+@router.get("/feed", response_model=StarDetailRead, summary="Получить ленту", tags=["Звёзды"])
 async def get_star_detail(
     db: AsyncSession = Depends(get_db),
     star_id: int | None = Query(default=None, alias="id"),
     next_star: bool = Query(default=False, alias="next"),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_optional_user),
 ):
     published = select(Star).where(Star.status == "Опубликован")
 
@@ -243,16 +279,16 @@ async def get_star_detail(
         "received_date": star.received_date,
         "habitable_planets": star.habitable_planets,
         "likes_count": likes_count,
-        "is_owner": int(star.creator_id == current_user["id"]),
+        "is_owner": int(current_user is not None and star.creator_id == current_user["id"]),
         "description": star.description,
     }
 
 
-@router.get("/catalog", response_model=list[StarRead])
+@router.get("/catalog", response_model=list[StarRead], summary="Получить каталог", tags=["Звёзды"])
 async def get_catalog_star(
     received_date: str = "",
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_optional_user),
 ):
     filter_date = None
     if received_date:
@@ -283,7 +319,7 @@ async def get_catalog_star(
             "received_date": star.received_date,
             "habitable_planets": star.habitable_planets,
             "likes_count": likes_count,
-            "is_owner": int(star.creator_id == current_user["id"]),
+            "is_owner": int(current_user is not None and star.creator_id == current_user["id"]),
         })
 
     return stars
@@ -291,15 +327,23 @@ async def get_catalog_star(
 
 
 
-@router.post("/users", response_model=UserRead, status_code=201)
+@router.post("/users", response_model=UserRead, status_code=201,
+    summary='Регистрация',
+    description='Доступно гостю. Создаёт пользователя. Пароль не возвращается. После регистрации выполните вход.',
+    tags=['Пользователи'],
+    responses={409: {'description': ''}},
+)
 async def register_user(
     payload: RegisterRequest,
     db: AsyncSession = Depends(get_db),
 ):
+    existing = await db.scalar(select(User.id).where(User.username == payload.username))
+    if existing is not None:
+        return Response(status_code=409)
     user = User(
-    username=payload.username,
-    password=payload.password,
-)
+        username=payload.username,
+        password=payload.password,
+    )
     db.add(user)
     await db.commit()
     await db.refresh(user)
@@ -309,10 +353,75 @@ async def register_user(
         username=user.username
     )
 
-@router.post("/users/login")
-async def login_user():
-    return Response(status_code=200)
+@router.post(
+    "/users/login",
+    response_model=UserRead,
+    summary="Вход пользователя",
+    tags=["Пользователи"],
+    responses={401: {"description": ''}},
+    description="Проверяет логин и пароль, создаёт сессию в Redis и устанавливает cookie.",
+)
+async def login_user(
+    payload: LoginRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    user = await db.scalar(
+        select(User).where(
+            User.username == payload.username
+        )
+    )
 
-@router.post("/users/logout")
-async def logout_user():
-    return Response(status_code=200)
+    if user is None or user.password != payload.password:
+        return Response(status_code=401)
+
+    session_id = token_urlsafe(32)
+
+    await redis_client.eval(
+        CREATE_SESSION_SCRIPT,
+        1,
+        f"session:{session_id}",
+        str(user.id),
+        settings.SESSION_TTL,
+    )
+
+    response.set_cookie(
+        key=settings.SESSION_COOKIE_NAME,
+        value=session_id,
+        max_age=settings.SESSION_TTL,
+        httponly=True,
+        samesite="lax",
+        secure=False,
+        path="/",
+    )
+
+    return UserRead(
+        id=user.id,
+        username=user.username,
+    )
+
+@router.post(
+    "/users/logout",
+    summary="Выход пользователя",
+    response_class=Response,
+    tags=["Пользователи"],
+    description="Удаляет текущую сессию из Redis и cookie из браузера.",
+)
+async def logout_user(request: Request):
+    session_id = request.cookies.get(
+        settings.SESSION_COOKIE_NAME
+    )
+
+    if session_id is not None:
+        await redis_client.delete(
+            f"session:{session_id}"
+        )
+
+    response = Response(status_code=200)
+
+    response.delete_cookie(
+        key=settings.SESSION_COOKIE_NAME,
+        path="/",
+    )
+
+    return response
